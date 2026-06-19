@@ -13,6 +13,7 @@ Run with: python bot.py
 Designed to be triggered weekly by Railway's Cron Schedule.
 """
 
+import argparse
 import json
 import os
 import re
@@ -256,14 +257,101 @@ def send_summary_end(new_count, checked_count):
     )
 
 
+def run_connectivity_test():
+    """Fast sanity check: confirms GEMINI_API_KEY and Telegram credentials both
+    work, without running the full 19-source scan. Use --test for this."""
+    print("=== Connectivity test ===")
+
+    print("\n[1/2] Testing Gemini API + Google Search grounding...")
+    try:
+        raw = call_gemini_with_search(
+            "Search the web and tell me: what is today's date? "
+            "Respond with exactly: [] (just the literal text, since this is only "
+            "a connectivity test and not a real funding search)."
+        )
+        print(f"  OK - Gemini responded ({len(raw)} chars). Sample: {raw[:120]!r}")
+        gemini_ok = True
+    except Exception as e:
+        print(f"  FAILED - Gemini API error: {e}")
+        gemini_ok = False
+
+    print("\n[2/2] Testing Telegram bot...")
+    try:
+        ok = send_telegram_message(
+            "🧪 Test message from Historica Grant Finder Bot - if you see this, "
+            "Telegram credentials are working correctly."
+        )
+        print("  OK - Telegram message sent, check your chat." if ok else "  FAILED - see warning above.")
+        telegram_ok = ok
+    except Exception as e:
+        print(f"  FAILED - Telegram error: {e}")
+        telegram_ok = False
+
+    print("\n=== Result ===")
+    if gemini_ok and telegram_ok:
+        print("Both Gemini and Telegram are working. You're good to run the real scan.")
+    else:
+        print("One or more checks failed - fix the issue above before relying on the weekly cron.")
+        sys.exit(1)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Historica Grant Finder Bot - finds open funding calls and sends them to Telegram."
+    )
+    parser.add_argument(
+        "--test", action="store_true",
+        help="Run a fast connectivity test only (Gemini + Telegram), no full scan."
+    )
+    parser.add_argument(
+        "--ignore-seen", action="store_true",
+        help="Run the full scan but ignore data/seen.json, so already-sent items are sent again. "
+             "Useful to confirm the pipeline produces real output right now."
+    )
+    parser.add_argument(
+        "--limit", type=int, default=None,
+        help="Only check the first N fixed sources (faster smoke test). Extra queries still run."
+    )
+    parser.add_argument(
+        "--source", type=str, default=None,
+        help="Only check the one fixed source whose name contains this text (case-insensitive)."
+    )
+    parser.add_argument(
+        "--skip-extra", action="store_true",
+        help="Skip the open-ended extra search queries (faster, fixed-sources-only run)."
+    )
+    return parser.parse_args()
+
+
 def main():
+    args = parse_args()
     require_env()
-    seen = load_seen()
+
+    if args.test:
+        run_connectivity_test()
+        return
+
+    seen = {} if args.ignore_seen else load_seen()
     all_new_items = []
     checked_count = 0
 
-    print(f"Checking {len(config.SOURCES)} fixed sources...")
-    for source in config.SOURCES:
+    sources = config.SOURCES
+    if args.source:
+        needle = args.source.lower()
+        sources = [s for s in sources if needle in s["name"].lower()]
+        if not sources:
+            print(f"No source found matching '{args.source}'. Available sources:")
+            for s in config.SOURCES:
+                print(f"  - {s['name']}")
+            sys.exit(1)
+    if args.limit is not None:
+        sources = sources[: args.limit]
+
+    if args.ignore_seen:
+        print("NOTE: --ignore-seen is set, dedup history will not be used or updated this run.\n")
+
+    print(f"Checking {len(sources)} fixed source(s)...")
+    for source in sources:
         print(f"  - {source['name']}")
         try:
             items = check_fixed_source(source)
@@ -278,32 +366,36 @@ def main():
                 seen[key] = {"first_seen": time.strftime("%Y-%m-%d"), "source": source["name"]}
         time.sleep(1)  # be polite between calls
 
-    print("Running extra open-ended search queries...")
-    try:
-        extra_items = check_extra_queries()
-    except Exception as e:
-        print(f"  ERROR running extra queries: {e}")
-        extra_items = []
-    checked_count += 1
-    for item in extra_items:
-        key = make_key(item)
-        if key not in seen:
-            all_new_items.append(item)
-            seen[key] = {"first_seen": time.strftime("%Y-%m-%d"), "source": "web search"}
+    if not args.skip_extra:
+        print("Running extra open-ended search queries...")
+        try:
+            extra_items = check_extra_queries()
+        except Exception as e:
+            print(f"  ERROR running extra queries: {e}")
+            extra_items = []
+        checked_count += 1
+        for item in extra_items:
+            key = make_key(item)
+            if key not in seen:
+                all_new_items.append(item)
+                seen[key] = {"first_seen": time.strftime("%Y-%m-%d"), "source": "web search"}
 
     print(f"Found {len(all_new_items)} new item(s).")
 
     if all_new_items:
         send_telegram_message(
-            f"🔎 Weekly funding scan: found {len(all_new_items)} new opportunity(ies)."
+            f"🔎 Funding scan: found {len(all_new_items)} new opportunity(ies)."
         )
         for item in all_new_items:
             send_telegram_message(format_message(item))
             time.sleep(1)
     else:
-        send_telegram_message("🔎 Weekly funding scan: no new opportunities found this week.")
+        send_telegram_message("🔎 Funding scan: no new opportunities found this run.")
 
-    save_seen(seen)
+    if not args.ignore_seen:
+        save_seen(seen)
+    else:
+        print("NOTE: --ignore-seen was set, data/seen.json was NOT updated.")
     print("Done.")
 
 
