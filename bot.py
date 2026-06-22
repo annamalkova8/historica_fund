@@ -25,6 +25,12 @@ import requests
 from google import genai
 from google.genai.types import Tool, GoogleSearch, GenerateContentConfig
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 import config
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
